@@ -75,16 +75,50 @@ fn load_sponsor(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("sponsor", color, egui::TextureOptions::LINEAR))
 }
 
-/// 最后两轮提醒：响两下
-fn beep_twice() {
-    std::thread::spawn(|| {
-        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
-        use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
-        unsafe {
-            MessageBeep(MB_ICONASTERISK);
-            std::thread::sleep(std::time::Duration::from_millis(260));
-            MessageBeep(MB_ICONASTERISK);
+/// 最后两轮提醒：响两下（自己合成，音量可调）
+fn beep_twice(enabled: bool, volume: u8) {
+    if !enabled || volume == 0 {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PLAYING: AtomicBool = AtomicBool::new(false);
+    if PLAYING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        use rodio::Source;
+        use std::time::Duration;
+
+        let play = || -> Result<(), String> {
+            let (_stream, handle) =
+                rodio::OutputStream::try_default().map_err(|e| e.to_string())?;
+            let vol = (volume as f32 / 100.0).clamp(0.0, 1.0);
+            for (freq, ms) in [(880.0, 190u64), (1046.0, 190u64)] {
+                let sink = rodio::Sink::try_new(&handle).map_err(|e| e.to_string())?;
+                sink.set_volume(vol);
+                sink.append(
+                    rodio::source::SineWave::new(freq)
+                        .take_duration(Duration::from_millis(ms))
+                        .amplify(0.85),
+                );
+                sink.sleep_until_end();
+                std::thread::sleep(Duration::from_millis(220));
+            }
+            Ok(())
+        };
+
+        if play().is_err() {
+            // 没有可用声卡时退回系统提示音
+            use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+            use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
+            unsafe {
+                MessageBeep(MB_ICONASTERISK);
+                std::thread::sleep(Duration::from_millis(260));
+                MessageBeep(MB_ICONASTERISK);
+            }
         }
+        PLAYING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -132,6 +166,7 @@ fn single_instance_ok() -> bool {
 
 fn main() -> eframe::Result<()> {
     ybb::assets::chdir_to_app();
+    migrate_old_files();
     if !single_instance_ok() {
         if let Some(w) = ybb::win::find("YBB ·") {
             ybb::win::force_foreground(w.hwnd);
@@ -241,10 +276,18 @@ struct LogLine {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Settings {
     max_reroll: u32,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     preload_model: bool,
     #[serde(default)]
     skip_driver_prompt: bool,
+    #[serde(default = "default_true")]
+    beep_enabled: bool,
+    #[serde(default = "default_beep_volume")]
+    beep_volume: u8,
+}
+
+fn default_beep_volume() -> u8 {
+    90
 }
 
 fn default_true() -> bool {
@@ -255,22 +298,37 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             max_reroll: 12,
-            preload_model: true,
+            preload_model: false,
             skip_driver_prompt: false,
+            beep_enabled: true,
+            beep_volume: 90,
         }
     }
 }
 
 fn load_settings() -> Settings {
-    std::fs::read_to_string("settings.json")
-        .ok()
-        .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-        .map(|s| Settings {
+    let path = std::path::Path::new("settings.json");
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return Settings::default(),
+    };
+    match serde_json::from_str::<Settings>(&raw) {
+        Ok(s) => Settings {
             max_reroll: s.max_reroll.min(99),
-            preload_model: s.preload_model,
+            preload_model: false,
             skip_driver_prompt: s.skip_driver_prompt,
-        })
-        .unwrap_or_default()
+            beep_enabled: s.beep_enabled,
+            beep_volume: s.beep_volume.min(100),
+        },
+        Err(_) => {
+            // 老版本/损坏配置：不覆盖原文件，先备份，再用默认值
+            let bak = std::path::Path::new("settings.old.json");
+            if !bak.exists() {
+                let _ = std::fs::rename(path, bak);
+            }
+            Settings::default()
+        }
+    }
 }
 
 fn save_settings(s: &Settings) {
@@ -349,6 +407,33 @@ fn toggle_row(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
     resp.changed()
 }
 
+
+/// 点开始时检查游戏窗口。宽和高分别检查，避免细长条窗口漏过。
+fn window_size_error() -> Option<String> {
+    let Some(w) = ybb::win::find("Feed The Cups") else {
+        return Some("没找到游戏窗口（标题含 Feed The Cups）。先把游戏打开，再点开始。".into());
+    };
+    let (_, _, cw, ch) = ybb::win::rect(w.hwnd);
+    let (cw, ch) = (cw.max(0), ch.max(0));
+    if cw >= ybb::consts::MIN_WIN_W && ch >= ybb::consts::MIN_WIN_H {
+        return None;
+    }
+    let which = match (
+        cw < ybb::consts::MIN_WIN_W,
+        ch < ybb::consts::MIN_WIN_H,
+    ) {
+        (true, true) => "宽和高都太小",
+        (true, false) => "宽度太小",
+        (false, true) => "高度太小",
+        _ => "尺寸太小",
+    };
+    Some(format!(
+        "游戏窗口太小：当前 {cw}×{ch}，{which}。请把窗口调到至少 {}×{} 像素（宽和高都要达到；窗口越大越稳），再点开始。",
+        ybb::consts::MIN_WIN_W,
+        ybb::consts::MIN_WIN_H
+    ))
+}
+
 fn menu_section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(7.0);
     ui.horizontal(|ui| {
@@ -383,6 +468,11 @@ struct App {
     max_reroll: u32,
     /// true = 打开程序就预加载模型；false = 只在选卡时加载，跑完释放
     preload_model: bool,
+    /// 最后两轮提示音
+    beep_enabled: bool,
+    beep_volume: u8,
+    /// 窗口太小/找不到窗口时的红字提示
+    window_warn: Option<String>,
     /// 首次启动检测到没装 Interception 驱动时弹窗
     driver_prompt: bool,
     driver_msg: Option<String>,
@@ -393,23 +483,88 @@ struct App {
     known_cards: Vec<String>,
 }
 
+fn read_queue_text(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// 首次运行/覆盖升级：cards.txt 不存在才从示例复制，绝不覆盖用户队列。
+fn load_queue_text() -> String {
+    if std::path::Path::new("cards.txt").exists() {
+        return read_queue_text("cards.txt");
+    }
+    let text = read_queue_text("cards.example.txt");
+    if !text.is_empty() {
+        let _ = std::fs::write("cards.txt", &text);
+    }
+    text
+}
+
+/// 默认卡池编进二进制；升级时把缺失卡名合并进用户的 card_pool.txt。
+const DEFAULT_CARD_POOL: &str = include_str!("../assets/card_pool.txt");
+
+fn load_known_cards() -> Vec<String> {
+    let path = std::path::Path::new("card_pool.txt");
+    let mut known: Vec<String> = std::fs::read_to_string(path)
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let before = known.len();
+    for line in DEFAULT_CARD_POOL.lines() {
+        let name = line.trim();
+        if name.is_empty() || name.starts_with('#') {
+            continue;
+        }
+        if !known.iter().any(|k| k == name) {
+            known.push(name.to_string());
+        }
+    }
+    if !path.exists() || known.len() != before {
+        let mut out = String::from("# 已知卡名（用于队列错字提示）\n");
+        for name in &known {
+            out.push_str(name);
+            out.push('\n');
+        }
+        let _ = std::fs::write(path, out);
+    }
+    known
+}
+
+/// 从旧版本覆盖升级时，把旧根目录的入口脚本移到备份目录，避免用户点错。
+fn migrate_old_files() {
+    let old = ["安装驱动.bat", "检查环境.bat"];
+    let dir = std::path::Path::new("_旧版本备份");
+    for name in old {
+        let src = std::path::Path::new(name);
+        if !src.exists() {
+            continue;
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let dst = dir.join(name);
+        if !dst.exists() {
+            let _ = std::fs::rename(src, dst);
+        }
+    }
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
 
-        let queue_text = std::fs::read_to_string("cards.txt")
-            .map(|s| {
-                s.lines()
-                    .filter(|l| !l.trim_start().starts_with('#'))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
+        let queue_text = load_queue_text();
         let settings = load_settings();
-        if settings.preload_model {
-            ybb::ort_ocr::preload(4);
-        }
 
         Self {
             ctx: cc.egui_ctx.clone(),
@@ -430,25 +585,21 @@ impl App {
                 .and_then(|v| v.parse().ok()),
             max_reroll: settings.max_reroll,
             preload_model: settings.preload_model,
+            beep_enabled: settings.beep_enabled,
+            beep_volume: settings.beep_volume,
+            window_warn: None,
             driver_prompt: (!settings.skip_driver_prompt
                 && matches!(
                     ybb::input::driver_status(),
                     ybb::input::DriverStatus::NotInstalled
+                        | ybb::input::DriverStatus::DllMissing
                 )),
             driver_msg: None,
             driver_done: false,
             skip_driver_prompt: settings.skip_driver_prompt,
             presets: presets::load(),
             preset_name: String::new(),
-            known_cards: std::fs::read_to_string("card_pool.txt")
-                .map(|s| {
-                    s.lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
+            known_cards: load_known_cards(),
         }
     }
 
@@ -549,6 +700,16 @@ impl App {
             return;
         }
         let start_index = start_index.min(queue.len() - 1);
+
+        // 点开始先查窗口：宽、高分别检查，细长条窗口也会被拦下
+        if let Some(msg) = window_size_error() {
+            self.window_warn = Some(msg.clone());
+            self.status = "窗口太小，已停止".into();
+            self.push(Level::Err, msg);
+            return;
+        }
+        self.window_warn = None;
+
         let body = format!("# 由 YBB 自动保存\n{}\n", queue.join("→"));
         let _ = std::fs::write("cards.txt", body);
 
@@ -577,7 +738,6 @@ impl App {
             max_reroll: self.max_reroll,
             use_interception: true,
             input: self.input_mode,
-            preload_model: self.preload_model,
         };
         let stop = self.stop.clone();
         let ctx = self.ctx.clone();
@@ -610,7 +770,7 @@ impl App {
                     if a == b && b > 1 && !self.end_warned {
                         self.end_warned = true;
                         self.push(Level::Warn, format!("只剩最后一轮（{a}/{b}）"));
-                        beep_twice();
+                        beep_twice(self.beep_enabled, self.beep_volume);
                     }
                     self.progress = Some((a, b, t));
                 }
@@ -645,7 +805,7 @@ impl App {
 
     fn log_text(&self) -> String {
         let mut s = String::new();
-        s.push_str("YBB v1.2\n");
+        s.push_str("YBB v1.3\n");
         if let Some((a, b, t)) = &self.progress {
             s.push_str(&format!("进度: {a}/{b}  {t}\n"));
         }
@@ -714,35 +874,49 @@ impl App {
                             max_reroll: self.max_reroll,
                             preload_model: self.preload_model,
                             skip_driver_prompt: self.skip_driver_prompt,
+                            beep_enabled: self.beep_enabled,
+                            beep_volume: self.beep_volume,
                         });
                     }
                 });
             });
             menu_hint(ui, "每轮最多重抽几次，0 表示不重抽");
 
-            menu_section(ui, "性能");
-            let mut preload = self.preload_model;
-            if toggle_row(ui, &mut preload, "启动时预加载模型") {
-                self.preload_model = preload;
+            menu_section(ui, "提醒");
+            let mut beep = self.beep_enabled;
+            if toggle_row(ui, &mut beep, "最后两轮提示音") {
+                self.beep_enabled = beep;
                 save_settings(&Settings {
                     max_reroll: self.max_reroll,
                     preload_model: self.preload_model,
                     skip_driver_prompt: self.skip_driver_prompt,
+                    beep_enabled: self.beep_enabled,
+                    beep_volume: self.beep_volume,
                 });
-                if preload {
-                    ybb::ort_ocr::preload(4);
-                } else {
-                    ybb::ort_ocr::clear_cache();
-                }
             }
-            menu_hint(
-                ui,
-                if self.preload_model {
-                    "打开程序就加载，点开始时不用等"
-                } else {
-                    "只在选卡时加载，跑完立即释放"
-                },
+            let mut vol = self.beep_volume as u32;
+            let slider = ui.add_enabled(
+                self.beep_enabled,
+                egui::Slider::new(&mut vol, 0..=100)
+                    .suffix("%")
+                    .text("音量"),
             );
+            if slider.changed() {
+                self.beep_volume = vol.min(100) as u8;
+            }
+            if slider.drag_stopped() || slider.lost_focus() {
+                save_settings(&Settings {
+                    max_reroll: self.max_reroll,
+                    preload_model: self.preload_model,
+                    skip_driver_prompt: self.skip_driver_prompt,
+                    beep_enabled: self.beep_enabled,
+                    beep_volume: self.beep_volume,
+                });
+            }
+            if ui.small_button("试听").clicked() {
+                beep_twice(true, self.beep_volume);
+            }
+            menu_hint(ui, "进入最后一轮时响两下；音量独立于系统提示音");
 
             menu_section(ui, "环境");
             if ui
@@ -811,7 +985,7 @@ impl App {
             ui.add_space(2.0);
             ui.separator();
             ui.label(
-                RichText::new("YBB v1.2  ·  歪歪子")
+                RichText::new("YBB v1.3  ·  歪歪子")
                     .size(9.5)
                     .color(SUB),
             );
@@ -822,7 +996,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("YBB").size(26.0).strong().color(ACCENT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("v1.2").size(10.5).color(SUB));
+                ui.label(RichText::new("v1.3").size(10.5).color(SUB));
                 self.settings_menu(ui);
             });
         });
@@ -869,6 +1043,34 @@ impl App {
             }
         });
     }
+    fn window_warn_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(msg) = self.window_warn.clone() else {
+            return;
+        };
+        egui::Frame::none()
+            .fill(Color32::from_rgb(0xFD, 0xEC, 0xEA))
+            .stroke(Stroke::new(1.0f32, ERRC))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("窗口太小，已停止")
+                            .size(13.0)
+                            .strong()
+                            .color(ERRC),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("知道了").clicked() {
+                            self.window_warn = None;
+                        }
+                    });
+                });
+                ui.label(RichText::new(msg).size(11.5).color(ERRC));
+            });
+        ui.add_space(8.0);
+    }
+
     fn driver_prompt_ui(&mut self, ctx: &egui::Context) {
         if !self.driver_prompt {
             return;
@@ -951,6 +1153,8 @@ impl App {
                         max_reroll: self.max_reroll,
                         preload_model: self.preload_model,
                         skip_driver_prompt: self.skip_driver_prompt,
+                        beep_enabled: self.beep_enabled,
+                        beep_volume: self.beep_volume,
                     });
                 }
 
@@ -1127,6 +1331,7 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 self.draw_header(ui);
                 ui.add_space(10.0);
+                self.window_warn_ui(ui);
 
                 // ---- 选卡队列 ----
                 section_title(ui, "选卡队列");

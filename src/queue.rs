@@ -125,6 +125,12 @@ mod tests {
         assert!(parse_queue("👉👉👉 ，， ").is_empty());
     }
 
+    /// 全角加号要归一化成半角，不能丢掉升级标记
+    #[test]
+    fn fullwidth_plus_normalized() {
+        assert_eq!(parse_queue("气球＋👉永生花＋"), vec!["气球+", "永生花+"]);
+    }
+
     #[test]
     fn digits_and_latin_allowed() {
         assert_eq!(parse_queue("2倍速👉AAA"), vec!["2倍速", "AAA"]);

@@ -8,12 +8,10 @@ pub mod input;
 pub mod maa;
 pub mod maa_sys;
 pub mod ocr;
-pub mod ort_ocr;
 pub mod picker;
 pub mod presets;
 pub mod queue;
 pub mod score;
-pub mod tuning;
 pub mod vigem;
 pub mod win;
 pub mod xinput;
@@ -21,6 +19,9 @@ pub mod xinput;
 pub mod consts {
     /// 目标窗口标题关键字
     pub const WINDOW_KEY: &str = "Feed The Cups";
+    /// 游戏窗口最小尺寸（宽、高分别检查）
+    pub const MIN_WIN_W: i32 = 1280;
+    pub const MIN_WIN_H: i32 = 720;
     /// 卡名匹配阈值
     pub const MATCH_THRESHOLD: f64 = 0.55;
 
