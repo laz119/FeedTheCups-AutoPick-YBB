@@ -43,6 +43,7 @@ pub fn ocr_model() -> Result<PathBuf, String> {
     find("model/ocr", "rec.onnx").ok_or_else(|| "找不到 model/ocr".to_string())
 }
 
+
 /// 打包版启动时把工作目录切到 exe 所在目录，保证 settings.json、cards.txt、
 /// card_pool.txt、日志、模板等相对路径都相对程序目录，而不是快捷方式的“起始位置”。
 /// 开发时（target/release 下没有 _internal/model）不动，避免影响 cargo run。
