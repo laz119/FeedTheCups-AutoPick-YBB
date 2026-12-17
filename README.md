@@ -38,7 +38,7 @@
 
 ## 直接使用(运行这三步即可使用)
 
-到 [Releases](../../releases) 下载 `YBB-v1.2-win64.zip`，解压后：
+到 [Releases](../../releases) 下载 `YBB-v1.X-win64.zip`，解压后：
 
 1. 双击 `安装Interception.bat`（UAC 点「是」），重启电脑
 2. 双击 `YBB.exe`，贴入队列，点「开始」
