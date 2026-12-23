@@ -38,11 +38,15 @@ YBB reads the three cards on screen, compares them with a preset queue, moves th
 
 ## Getting started (three steps)
 
-Download `YBB-v1.4-win64.zip` from [Releases](../../releases), extract it, then:
+Download `YBB-v1.X-win64.zip` from [Releases](../../releases), extract it, then:
 
 1. Run `安装Interception.bat` (click "Yes" on the UAC prompt) and reboot.
    YBB.exe also detects the missing driver on first launch and offers to install it.
 2. Run `YBB.exe`, paste your card queue and press **开始** (Start).
+
+
+<img width="225" height="225" alt="image" src="https://github.com/user-attachments/assets/b649fc03-936c-4d15-bca0-f7358c1ef6e5" />
+
 
 ## Unsigned build notice
 
@@ -53,8 +57,6 @@ This app is not code-signed, so Windows may show "Unknown publisher" or a SmartS
 - You do not need to disable Defender or SmartScreen.
 - Installing the keyboard driver separately triggers UAC; that is the driver installer requesting admin rights, not YBB itself.
 
-
-<img width="225" height="225" alt="image" src="https://github.com/user-attachments/assets/b649fc03-936c-4d15-bca0-f7358c1ef6e5" />
 
 
 ## Build from source (not needed for normal use)

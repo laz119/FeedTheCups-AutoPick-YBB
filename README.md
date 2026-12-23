@@ -39,13 +39,13 @@
 
 ## 直接使用(运行这三步即可使用)
 
-到 [Releases](../../releases) 下载 `YBB-v1.4-win64.zip`，解压后：
+到 [Releases](../../releases) 下载 `YBB-v1.X-win64.zip`，解压后：
 
 1. 双击 `安装Interception.bat`（UAC 点「是」），重启电脑
 2. 双击 `YBB.exe`，贴入队列，点「开始」
 
-<img width="225" height="225" alt="image" src="https://github.com/user-attachments/assets/b649fc03-936c-4d15-bca0-f7358c1ef6e5" />
 
+<img width="225" height="225" alt="image" src="https://github.com/user-attachments/assets/b649fc03-936c-4d15-bca0-f7358c1ef6e5" />
 
 ## 未签名提示
 
@@ -55,6 +55,7 @@
 - 只从本仓库的 Releases 下载，并核对 SHA-256；
 - 不需要关闭 Defender 或 SmartScreen；
 - 安装驱动时会单独弹 UAC，那是驱动安装器需要管理员权限，和主程序无关。
+
 
 
 ## 从源码构建（非开发不需要这些）
