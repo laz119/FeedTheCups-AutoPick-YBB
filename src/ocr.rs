@@ -12,6 +12,22 @@ use crate::maa::{Image, Maa};
 
 const STATUS_SUCCEEDED: i32 = 3000;
 
+/// Maa 的推理后端编号，与 `MaaResOption_InferenceExecutionProvider` 一致
+pub const EP_CPU: i32 = 1;
+pub const EP_WEBGPU: i32 = 5;
+
+/// 后端编号转可读名字，日志和界面都用它
+pub fn ep_name(ep: i32) -> &'static str {
+    match ep {
+        0 => "Auto",
+        EP_CPU => "CPU",
+        2 => "DirectML",
+        4 => "CUDA",
+        EP_WEBGPU => "WebGPU",
+        _ => "未知",
+    }
+}
+
 /// 一次 OCR 命中的结果
 #[derive(Debug, Clone)]
 pub struct OcrItem {

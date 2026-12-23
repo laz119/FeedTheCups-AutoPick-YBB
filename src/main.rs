@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use ybb::consts::WINDOW_KEY;
 use ybb::maa::{self, Controller, Maa};
-use ybb::queue::{parse_queue, parse_queue_file};
+use ybb::queue::{parse_queue_items, parse_queue_items_file};
 use ybb::win;
 
 /// 同时输出到控制台和 run.log，方便事后分析每一段的耗时
@@ -67,7 +67,7 @@ fn main() {
         "parse" => parse_cmd(&args[1..]),
         "selftest" => selftest(),
         "-V" | "--version" | "version" => {
-            println!("YBB v1.3 —— 杯杯倒满 地铁自动选卡");
+            println!("YBB v1.4 —— 杯杯倒满 地铁自动选卡");
             println!("作者: 歪歪子  <1443423104@qq.com>");
             println!("开源协议: MIT（可自由复制修改，保留版权声明即可）");
             println!("查看完整协议: ybb-cli.exe --license");
@@ -93,7 +93,7 @@ fn main() {
             println!("  ybb-cli.exe ocr <图片>       对一张截图跑 OCR，认三张卡名并报耗时");
             println!("  ybb-cli.exe focus <图片>     读三张卡名 + 判定焦点在第几张（调试用）");
             println!("  ybb-cli.exe windows [关键字]  列出可见窗口");
-            println!("  ybb-cli.exe parse \"卡片串\"   只解析队列，验证分隔符");
+            println!("  ybb-cli.exe parse \"卡片串\"   只解析队列，验证分隔符（卡名带数字=第几次出现才选）");
         }
     }
 }
@@ -195,9 +195,9 @@ fn run_cmd(rest: &[String]) {
         pos.push(a.clone());
     }
     let queue = if pos.is_empty() {
-        parse_queue_file(&std::fs::read_to_string("cards.txt").unwrap_or_default())
+        parse_queue_items_file(&std::fs::read_to_string("cards.txt").unwrap_or_default())
     } else {
-        parse_queue(&pos.join(" "))
+        parse_queue_items(&pos.join(" "))
     };
     if queue.is_empty() {
         die("队列是空的");
@@ -205,6 +205,19 @@ fn run_cmd(rest: &[String]) {
 
     logfile::init();
     logln!("共 {} 轮{}", queue.len(), if go { "" } else { "（空跑，不按键）" });
+    for (i, item) in queue.iter().enumerate() {
+        if item.pick_on == 0 {
+            die(&format!(
+                "第 {} 轮「{}」的出现次数写的是 0；次数要写 1 或更大的整数（比如 {}2 表示第 2 次出现才选）",
+                i + 1,
+                item.name,
+                item.name
+            ));
+        }
+        if item.pick_on > 1 {
+            logln!("第 {} 轮「{}」：第 {} 次出现才选（首次出现会跳过重抽）", i + 1, item.name, item.pick_on);
+        }
+    }
 
     let input_mode = if rest.iter().any(|a| a == "--input") {
         let v = rest
@@ -224,10 +237,13 @@ fn run_cmd(rest: &[String]) {
     let cfg = ybb::engine::Config {
         queue,
         start_index: 0,
+        resume_seen: 0,
         go,
         max_reroll,
         use_interception: use_icpt,
         input: input_mode,
+        // CLI 用 --gpu 打开硬件加速，方便不经过界面直接验证
+        gpu_accel: rest.iter().any(|a| a == "--gpu"),
     };
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     ybb::engine::run(
@@ -241,6 +257,7 @@ fn run_cmd(rest: &[String]) {
                 logln!("\n第 {a}/{b} 轮  目标={t:?}");
             }
             ybb::engine::Msg::Phase(_) => {}
+            ybb::engine::Msg::Seen(_, _) => {}
             ybb::engine::Msg::Done(r) => match r {
                 Ok(()) => {}
                 Err(e) => logln!("停止：{e}"),
@@ -338,14 +355,20 @@ fn dry_cmd(rest: &[String]) {
     let cards_arg: Vec<String> = rest.iter().filter(|a| !a.starts_with("--")).cloned().collect();
     let queue = if cards_arg.is_empty() {
         let txt = std::fs::read_to_string("cards.txt").unwrap_or_default();
-        parse_queue_file(&txt)
+        parse_queue_items_file(&txt)
     } else {
-        parse_queue(&cards_arg.join(" "))
+        parse_queue_items(&cards_arg.join(" "))
     };
     if queue.is_empty() {
         die("没有目标卡：在命令行里给一个，或把 cards.txt 填上");
     }
-    let target = &queue[0];
+    let target = &queue[0].name;
+    if queue[0].pick_on == 0 {
+        die("目标卡的次数写的是 0；次数要写 1 或更大的整数");
+    }
+    if queue[0].pick_on > 1 {
+        println!("注意：{} 设定第 {} 次出现才选（本次只是试识别，不按键）", target, queue[0].pick_on);
+    }
 
     let (maa, tasker) = init_ocr();
     let Some(win) = win::find(WINDOW_KEY) else {
@@ -910,10 +933,20 @@ fn parse_cmd(rest: &[String]) {
     } else {
         rest.join(" ")
     };
-    let cards = parse_queue(&text);
-    println!("共 {} 轮", cards.len());
-    for (i, c) in cards.iter().enumerate() {
-        println!("  {:2}. {}", i + 1, c);
+    let items = parse_queue_items(&text);
+    println!("共 {} 轮", items.len());
+    for (i, it) in items.iter().enumerate() {
+        if it.pick_on == 1 {
+            println!("  {:2}. {}", i + 1, it.name);
+        } else {
+            println!(
+                "  {:2}. {}  （第 {} 次出现才选{}）",
+                i + 1,
+                it.name,
+                it.pick_on,
+                if it.pick_on == 0 { " —— 次数写错了，要写 1 或更大" } else { "" }
+            );
+        }
     }
 }
 
