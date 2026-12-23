@@ -6,7 +6,7 @@
 
 **选一张卡不到 1 秒，比手动快 3 倍** · 绿色免安装 · 支持自动重抽
 
-[中文](README.md) · [English](README.en.md) · [下载](#download) · [License](LICENSE)
+[中文](README.md) · [English](README.en.md) · [下载](#直接使用) · [License](LICENSE)
 
 </div>
 
@@ -18,13 +18,12 @@
 
 ## 特点
 
-- **快**：正常选一张卡约 0.4 秒
-  - 目标在焦点位约 0.4 秒（直接确认）
-  - 推 1 格约 0.4 秒
-  - 推 2 格约 0.5 秒
-  - 空跑看卡约 0.1 秒
-- **准**：卡名评分严格匹配，不会把「球」当成「气球」；焦点 OCR 优先，不误判
-- **稳**：翻牌动画旧帧自动检测并重读；识别异常自动按 S 清介绍面板；单实例锁
+- **快**：不用固定 sleep 死等，8ms 轮询画面像素变化，画面一稳定立刻继续
+  - 目标在焦点位约 0.6–0.9 秒
+  - 推 1 格约 0.85 秒
+  - 推 2 格约 1.2–1.5 秒
+  - 每次重抽等新卡约 0.2 秒
+- **判焦点用模板匹配**：12ms 出结果，比 OCR 快约 20 倍，失败自动退回 OCR 不会错
 - **绿色**：不写注册表、不装运行库，整个目录可随便挪
 - **安全**：读不到焦点直接停下，不会瞎按导致选错卡
 
@@ -32,22 +31,17 @@
 
 - Windows 10 / 11 x64
 - 游戏切成**窗口**或**无边框窗口**（独占全屏截不到画面）
-- 首次使用需安装 [Interception](https://github.com/oblitum/Interception) 键盘驱动，装完重启（驱动已经打包进 releases，直接阅读下一节即可，无需单独下载）
+- 首次使用需安装 [Interception](https://github.com/oblitum/Interception) 键盘驱动，装完重启
 
-<a id="download"></a>
+## 直接使用
 
-## 直接使用(运行这三步即可使用)
+到 [Releases](../../releases) 下载 `YBB-v1.X.zip`，解压后：
 
-到 [Releases](../../releases) 下载 `YBB-v1.X-win64.zip`，解压后：
+1. 双击 `安装驱动.bat`（UAC 点「是」），重启电脑
+2. 双击 `检查环境.bat` 确认各项就绪
+3. 双击 `YBB.exe`，贴入队列，点「开始」
 
-1. 双击 `安装Interception.bat`（UAC 点「是」），重启电脑
-2. 双击 `YBB.exe`，贴入队列，点「开始」
-
-
-<img width="225" height="225" alt="image" src="https://github.com/user-attachments/assets/b649fc03-936c-4d15-bca0-f7358c1ef6e5" />
-
-
-## 从源码构建（非开发不需要这些）
+## 从源码构建
 
 除 Rust 工具链外还需要 MinGW（`windres` 用来嵌 exe 图标）。
 
@@ -78,7 +72,7 @@ cargo build --release
 这些都可以从 Releases 里的发行包直接复制。
 
 默认按相对路径查找：当前目录、可执行文件所在目录、逐级父目录。
-如果想把资源放在别处，设环境变量 `YBB_ROOT` 指向资源根目录即可。
+如果想把资源放在别处，设环境变量 `YBB_ASSET_ROOT` 指向资源根目录即可。
 
 ## 命令行
 

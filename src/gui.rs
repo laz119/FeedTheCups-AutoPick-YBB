@@ -16,7 +16,7 @@ use egui::{
 
 use ybb::engine::{self, Config, Level, Msg, Phase};
 use ybb::input::InputMode;
-use ybb::queue::parse_queue;
+use ybb::queue::parse_queue_items;
 use ybb::presets::{self, PresetMap};
 
 const BG: Color32 = Color32::from_rgb(0xFA, 0xF8, 0xF4);
@@ -275,6 +275,7 @@ struct LogLine {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Settings {
+    #[serde(default = "default_max_reroll")]
     max_reroll: u32,
     #[serde(default)]
     preload_model: bool,
@@ -284,10 +285,17 @@ struct Settings {
     beep_enabled: bool,
     #[serde(default = "default_beep_volume")]
     beep_volume: u8,
+    /// 硬件加速：让显卡分担 OCR 计算。默认开，关掉时行为与 v1.3 完全一致。
+    #[serde(default = "default_true")]
+    gpu_accel: bool,
 }
 
 fn default_beep_volume() -> u8 {
     90
+}
+
+fn default_max_reroll() -> u32 {
+    12
 }
 
 fn default_true() -> bool {
@@ -302,6 +310,7 @@ impl Default for Settings {
             skip_driver_prompt: false,
             beep_enabled: true,
             beep_volume: 90,
+            gpu_accel: true,
         }
     }
 }
@@ -319,6 +328,7 @@ fn load_settings() -> Settings {
             skip_driver_prompt: s.skip_driver_prompt,
             beep_enabled: s.beep_enabled,
             beep_volume: s.beep_volume.min(100),
+            gpu_accel: s.gpu_accel,
         },
         Err(_) => {
             // 老版本/损坏配置：不覆盖原文件，先备份，再用默认值
@@ -358,6 +368,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 fn phase_text(p: Phase) -> &'static str {
     match p {
         Phase::Idle => "待机",
+        Phase::WarmingUp => "正在预热显卡（首次较慢，请稍候）",
         Phase::WaitingScreen => "等待选卡画面",
         Phase::Reading => "识别卡名",
         Phase::MovingFocus => "移动焦点",
@@ -449,14 +460,103 @@ fn menu_hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(9.8).color(SUB));
 }
 
+/// 发给常驻引擎线程的指令
+enum WarmCmd {
+    /// 换用新的配置重新建引擎（勾选状态变了、或者上次建失败）
+    Rebuild(bool),
+    /// 用现成的引擎跑一轮队列
+    Run(Config, Arc<AtomicBool>),
+    /// 退出线程
+    Quit,
+}
+
+/// 常驻引擎线程：建引擎 → 预热 → 等指令 → 跑 → 等指令 ...
+///
+/// 为什么要一条线程从头待到尾：`Tasker` 内部是裸指针，没有 `Send`，跨线程传不安全。
+/// 把「建引擎」和「用引擎」放在同一线程，就能让预热结果一直有效 —— 实测复用已预热的
+/// 引擎首次读卡 34ms，而销毁重建要 ~1.5s。
+fn spawn_warm_worker(
+    initial_gpu: bool,
+    emit: impl Fn(Msg) + Send + Clone + 'static,
+) -> mpsc::Sender<WarmCmd> {
+    let (tx, rx) = mpsc::channel::<WarmCmd>();
+    std::thread::spawn(move || {
+        // 引擎连同「是不是 GPU 版本」一起记下来，勾选状态变了才知道该不该重建
+        let mut engine: Option<(bool, engine::Engine)> = None;
+
+        // 启动即预热：用户还在开游戏、切窗口，这几秒被藏在他没准备好的时候
+        if initial_gpu {
+            engine = build_engine(true, &emit, "预热失败：{e}（点开始时会重试）");
+        }
+
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                WarmCmd::Quit => break,
+
+                WarmCmd::Rebuild(want_gpu) => {
+                    engine = None;
+                    if want_gpu {
+                        engine = build_engine(true, &emit, "预热失败：{e}");
+                    }
+                }
+
+                WarmCmd::Run(cfg, stop) => {
+                    // 勾选状态可能变了（比如启动时没勾、后来才勾），配置对不上就重建
+                    if engine.as_ref().map(|(g, _)| *g) != Some(cfg.gpu_accel) {
+                        engine = None;
+                    }
+                    if engine.is_none() {
+                        match engine::Engine::build(cfg.gpu_accel, &emit) {
+                            Ok(e) => engine = Some((cfg.gpu_accel, e)),
+                            Err(e) => {
+                                emit(Msg::Log(Level::Err, e));
+                                emit(Msg::Done(Err("引擎初始化失败".into())));
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some((_, eng)) = engine.as_ref() {
+                        engine::run_with(cfg, eng, emit.clone(), stop);
+                    }
+                    // 跑完保留引擎：下次点开始依然是热的
+                }
+            }
+        }
+    });
+    tx
+}
+
+/// 建引擎（含预热）。失败只记一条日志，返回 None 让调用方照常往下走。
+///
+/// 模板里的 `{e}` 用 `&str` 传入，是为了让「启动预热失败」比「临时重建失败」
+/// 多带一句「点开始时会重试」，免得用户误以为程序坏了。
+fn build_engine(
+    gpu: bool,
+    emit: &impl Fn(Msg),
+    fail_fmt: &str,
+) -> Option<(bool, engine::Engine)> {
+    match engine::Engine::build(gpu, emit) {
+        Ok(e) => {
+            // 预热会把状态条改成「正在预热显卡」，建好后要还回去，
+            // 否则用户看到的就是一直卡在那句话上。
+            emit(Msg::Phase(Phase::Idle));
+            Some((gpu, e))
+        }
+        Err(e) => {
+            emit(Msg::Log(Level::Warn, fail_fmt.replace("{e}", &e)));
+            None
+        }
+    }
+}
+
 struct App {
-    ctx: egui::Context,
     queue_text: String,
     log: Vec<LogLine>,
     status: String,
     progress: Option<(usize, usize, String)>,
     running: bool,
-    rx: Option<mpsc::Receiver<Msg>>,
+    /// 引擎线程发来的消息。通道从创建到退出一直存在，不随单次运行开关。
+    rx: mpsc::Receiver<Msg>,
     stop: Arc<AtomicBool>,
     go: bool,
     input_mode: InputMode,
@@ -464,6 +564,9 @@ struct App {
     end_warned: bool,
     /// 出错/停止后可以从哪一轮继续（0 起）
     resume_at: Option<usize>,
+    /// 「继续」时，这一轮之前已经看到目标卡多少次（`*2` 这类卡用）。
+    /// 停止前刷过一次就记 1，点继续接着算，不从 0 重来。
+    resume_seen: Option<(usize, u32)>,
     /// 每轮最多重抽次数
     max_reroll: u32,
     /// true = 打开程序就预加载模型；false = 只在选卡时加载，跑完释放
@@ -471,6 +574,8 @@ struct App {
     /// 最后两轮提示音
     beep_enabled: bool,
     beep_volume: u8,
+    /// 硬件加速开关（GPU 分担 OCR），默认关
+    gpu_accel: bool,
     /// 窗口太小/找不到窗口时的红字提示
     window_warn: Option<String>,
     /// 首次启动检测到没装 Interception 驱动时弹窗
@@ -481,6 +586,9 @@ struct App {
     presets: PresetMap,
     preset_name: String,
     known_cards: Vec<String>,
+    /// 常驻引擎线程的指令通道。引擎（含编译好的着色器）必须留在同一个线程里，
+    /// 所以不持有引擎本身，只发指令过去。
+    warm_tx: Option<mpsc::Sender<WarmCmd>>,
 }
 
 fn read_queue_text(path: &str) -> String {
@@ -566,14 +674,26 @@ impl App {
         let queue_text = load_queue_text();
         let settings = load_settings();
 
+        // 消息通道常驻：预热线程和「跑队列」共用同一个发送端，界面只认这一条接收端。
+        // 以前每点一次开始都新建一对 channel，现在引擎线程活到程序退出，通道也就一直用。
+        let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
+        let repaint_ctx = cc.egui_ctx.clone();
+        let emit = move |m: Msg| {
+            let _ = msg_tx.send(m);
+            repaint_ctx.request_repaint();
+        };
+
+        // 勾了硬件加速就在这里把引擎建好、着色器编译好。用户此时还在开游戏、切窗口，
+        // 这几秒正好藏在他没准备好的时候，点开始时就不用等预热了。
+        let warm_tx = spawn_warm_worker(settings.gpu_accel, emit);
+
         Self {
-            ctx: cc.egui_ctx.clone(),
             queue_text,
             log: Vec::new(),
             status: "待机".into(),
             progress: None,
             running: false,
-            rx: None,
+            rx: msg_rx,
             stop: Arc::new(AtomicBool::new(false)),
             go: true,
             input_mode: InputMode::Keyboard,
@@ -583,10 +703,12 @@ impl App {
             resume_at: std::env::var("YBB_UI_RESUME")
                 .ok()
                 .and_then(|v| v.parse().ok()),
+            resume_seen: None,
             max_reroll: settings.max_reroll,
             preload_model: settings.preload_model,
             beep_enabled: settings.beep_enabled,
             beep_volume: settings.beep_volume,
+            gpu_accel: settings.gpu_accel,
             window_warn: None,
             driver_prompt: (!settings.skip_driver_prompt
                 && matches!(
@@ -600,11 +722,25 @@ impl App {
             presets: presets::load(),
             preset_name: String::new(),
             known_cards: load_known_cards(),
+            warm_tx: Some(warm_tx),
         }
     }
 
     fn rounds(&self) -> usize {
-        parse_queue(&self.queue_text).len()
+        parse_queue_items(&self.queue_text).len()
+    }
+
+    /// 从当前界面状态拼出设置并落盘。
+    /// 统一入口，避免每加一个设置项就要改四五处、漏掉任何一处就写丢配置。
+    fn persist_settings(&self) {
+        save_settings(&Settings {
+            max_reroll: self.max_reroll,
+            preload_model: self.preload_model,
+            skip_driver_prompt: self.skip_driver_prompt,
+            beep_enabled: self.beep_enabled,
+            beep_volume: self.beep_volume,
+            gpu_accel: self.gpu_accel,
+        });
     }
 
     fn save_preset(&mut self) {
@@ -622,6 +758,7 @@ impl App {
             self.queue_text = text.clone();
             self.progress = None;
             self.resume_at = None;
+            self.resume_seen = None;
         }
     }
 
@@ -631,16 +768,44 @@ impl App {
     }
 
     fn validation_hints(&self) -> Vec<String> {
-        let names = parse_queue(&self.queue_text);
+        let items = parse_queue_items(&self.queue_text);
         let mut hints = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        for n in &names {
-            if !seen.insert(n.clone()) {
-                hints.push(format!("队列里重复了「{n}」"));
+        for it in &items {
+            // 「气球」和「气球2」是两轮不同的设定，不算重复
+            let key = (it.name.clone(), it.pick_on);
+            if !seen.insert(key) {
+                hints.push(format!("队列里重复了「{}」", it.label()));
+            }
+            if it.pick_on == 0 {
+                hints.push(format!(
+                    "「{}」的次数写的是 0，要写 1 或更大的整数（如 {}2）",
+                    it.name, it.name
+                ));
+            }
+            // `气球2+`：数字夹在 + 前面，看着像次数其实不是。别让它悄悄变成一个不存在的卡名
+            if let Some(stem) = it.name.strip_suffix('+') {
+                if stem.ends_with(|c: char| c.is_ascii_digit()) {
+                    let base = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+                    let digits = &stem[base.len()..];
+                    if base.is_empty() {
+                        hints.push(format!(
+                            "「{}」的数字要写在 + 后面：{}",
+                            it.name, it.name
+                        ));
+                    } else if digits.parse::<u32>().map(|n| n >= 1).unwrap_or(false) {
+                        hints.push(format!(
+                            "「{}」的数字要写在 + 后面：{}",
+                            it.name,
+                            format!("{base}+{digits}")
+                        ));
+                    }
+                }
             }
         }
         if !self.known_cards.is_empty() {
-            for n in &names {
+            for it in &items {
+                let n = &it.name;
                 if self.known_cards.iter().any(|k| k == n) {
                     continue;
                 }
@@ -661,6 +826,21 @@ impl App {
         }
         hints.truncate(4);
         hints
+    }
+
+    /// 队列里哪些卡设了「第几次出现才选」，显示在提示区
+    fn count_hint(&self) -> Option<String> {
+        let items = parse_queue_items(&self.queue_text);
+        let parts: Vec<String> = items
+            .iter()
+            .filter(|it| it.pick_on > 1)
+            .map(|it| format!("{}(第{}次)", it.name, it.pick_on))
+            .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("设了出现次数：{}", parts.join("、")))
+        }
     }
 
     fn push(&mut self, level: Level, text: String) {
@@ -694,12 +874,24 @@ impl App {
         if self.running {
             return;
         }
-        let queue = parse_queue(&self.queue_text);
+        let queue = parse_queue_items(&self.queue_text);
         if queue.is_empty() {
             self.push(Level::Err, "队列是空的，先把卡名贴进来".into());
             return;
         }
         let start_index = start_index.min(queue.len() - 1);
+
+        // 出现次数写了 0：拦下来，别等跑了才发现
+        if let Some(bad) = queue.iter().find(|it| it.pick_on == 0) {
+            self.push(
+                Level::Err,
+                format!(
+                    "「{}」的次数写的是 0，要写 1 或更大的整数（比如 {}2 表示第 2 次出现才选）",
+                    bad.name, bad.name
+                ),
+            );
+            return;
+        }
 
         // 点开始先查窗口：宽、高分别检查，细长条窗口也会被拦下
         if let Some(msg) = window_size_error() {
@@ -710,9 +902,20 @@ impl App {
         }
         self.window_warn = None;
 
-        let body = format!("# 由 YBB 自动保存\n{}\n", queue.join("→"));
+        // 写回 cards.txt 要保留原始次数标记，否则下次打开 `完美一天2` 就变成 `完美一天`
+        let labels: Vec<String> = queue.iter().map(|it| it.label()).collect();
+        let body = format!("# 由 YBB 自动保存\n{}\n", labels.join("→"));
         let _ = std::fs::write("cards.txt", body);
 
+        // 继续同一轮时，把停止前已经「看到目标卡」的次数接着算，不从 0 重来
+        let resume_seen = if fresh {
+            0
+        } else {
+            match self.resume_seen.take() {
+                Some((idx, n)) if idx == start_index => n,
+                _ => 0,
+            }
+        };
         if fresh {
             self.log.clear();
             self.progress = None;
@@ -721,50 +924,65 @@ impl App {
                 Level::Info,
                 format!("── 从第 {} 轮继续 ──", start_index + 1),
             );
+            if queue[start_index].pick_on > 1 && resume_seen > 0 {
+                self.push(
+                    Level::Info,
+                    format!(
+                        "「{}」停止前已看到 {} 次（设定第 {} 次出现才选），接着算",
+                        queue[start_index].name, resume_seen, queue[start_index].pick_on
+                    ),
+                );
+            }
         }
         self.resume_at = None;
+        self.resume_seen = None;
         self.running = true;
         self.stop = Arc::new(AtomicBool::new(false));
         self.end_warned = false;
         self.status = if self.go { "运行中".into() } else { "空跑中".into() };
 
-        let (tx, rx) = mpsc::channel::<Msg>();
-        self.rx = Some(rx);
-
         let cfg = Config {
             queue,
             start_index,
+            resume_seen,
             go: self.go,
             max_reroll: self.max_reroll,
             use_interception: true,
             input: self.input_mode,
+            gpu_accel: self.gpu_accel,
         };
         let stop = self.stop.clone();
-        let ctx = self.ctx.clone();
 
-        std::thread::spawn(move || {
-            engine::run(
-                cfg,
-                move |m| {
-                    let _ = tx.send(m);
-                    ctx.request_repaint();
-                },
-                stop,
-            );
-        });
+        // 引擎线程从启动就一直等着，这里只要把配置递过去。
+        // 之前是每次点开始新开一条线程、现建引擎，那样启动时预热好的着色器就白扔了。
+        let Some(tx) = &self.warm_tx else {
+            self.running = false;
+            self.status = "待机".into();
+            self.push(Level::Err, "引擎线程没起来，请重启程序".into());
+            return;
+        };
+        if tx.send(WarmCmd::Run(cfg, stop)).is_err() {
+            self.running = false;
+            self.status = "待机".into();
+            self.push(Level::Err, "引擎线程已退出，请重启程序".into());
+        }
     }
 
     fn poll(&mut self) {
         let mut batch: Vec<Msg> = Vec::new();
-        if let Some(rx) = &self.rx {
-            while let Ok(m) = rx.try_recv() {
-                batch.push(m);
-            }
+        while let Ok(m) = self.rx.try_recv() {
+            batch.push(m);
         }
         for m in batch {
             match m {
                 Msg::Log(lv, s) => self.push(lv, s),
-                Msg::Phase(p) => self.status = phase_text(p).into(),
+                Msg::Phase(p) => {
+                    // 预热结束会发一条「回到待机」。用户可能在预热还没跑完时就点了
+                    // 开始，这时状态已经是「运行中」，不能被它盖回去。
+                    if !(p == Phase::Idle && self.running) {
+                        self.status = phase_text(p).into();
+                    }
+                }
                 Msg::Progress(a, b, t) => {
                     // 进入最后一轮 = 前面都选完了，提醒快结束
                     if a == b && b > 1 && !self.end_warned {
@@ -774,11 +992,17 @@ impl App {
                     }
                     self.progress = Some((a, b, t));
                 }
+                Msg::Seen(i, n) => {
+                    // 记下当前轮已看到目标卡多少次：停止后点「继续」接着算，
+                    // 刷过一次就算刷过一次，不从 0 重来
+                    self.resume_seen = Some((i, n));
+                }
                 Msg::Done(r) => {
                     self.running = false;
                     match r {
                         Ok(()) => {
                             self.resume_at = None;
+                            self.resume_seen = None;
                             self.status = "完成".into();
                             self.push(Level::Ok, "── 全部完成 ──".into());
                         }
@@ -786,6 +1010,7 @@ impl App {
                             self.push(Level::Err, format!("── {e} ──"));
                             if let Some((a, _, _)) = self.progress {
                                 self.resume_at = Some(a.saturating_sub(1));
+                                // resume_seen 保留：引擎线程已记下这轮看到的次数
                                 self.status = "已停止 · 可继续".into();
                                 self.push(
                                     Level::Warn,
@@ -805,7 +1030,7 @@ impl App {
 
     fn log_text(&self) -> String {
         let mut s = String::new();
-        s.push_str("YBB v1.3\n");
+        s.push_str("YBB v1.4\n");
         if let Some((a, b, t)) = &self.progress {
             s.push_str(&format!("进度: {a}/{b}  {t}\n"));
         }
@@ -870,13 +1095,7 @@ impl App {
                             .suffix(" 次"),
                     );
                     if resp.changed() {
-                        save_settings(&Settings {
-                            max_reroll: self.max_reroll,
-                            preload_model: self.preload_model,
-                            skip_driver_prompt: self.skip_driver_prompt,
-                            beep_enabled: self.beep_enabled,
-                            beep_volume: self.beep_volume,
-                        });
+                        self.persist_settings();
                     }
                 });
             });
@@ -886,13 +1105,7 @@ impl App {
             let mut beep = self.beep_enabled;
             if toggle_row(ui, &mut beep, "最后两轮提示音") {
                 self.beep_enabled = beep;
-                save_settings(&Settings {
-                    max_reroll: self.max_reroll,
-                    preload_model: self.preload_model,
-                    skip_driver_prompt: self.skip_driver_prompt,
-                    beep_enabled: self.beep_enabled,
-                    beep_volume: self.beep_volume,
-                });
+                self.persist_settings();
             }
             let mut vol = self.beep_volume as u32;
             let slider = ui.add_enabled(
@@ -905,13 +1118,7 @@ impl App {
                 self.beep_volume = vol.min(100) as u8;
             }
             if slider.drag_stopped() || slider.lost_focus() {
-                save_settings(&Settings {
-                    max_reroll: self.max_reroll,
-                    preload_model: self.preload_model,
-                    skip_driver_prompt: self.skip_driver_prompt,
-                    beep_enabled: self.beep_enabled,
-                    beep_volume: self.beep_volume,
-                });
+                self.persist_settings();
             }
             if ui.small_button("试听").clicked() {
                 beep_twice(true, self.beep_volume);
@@ -985,7 +1192,7 @@ impl App {
             ui.add_space(2.0);
             ui.separator();
             ui.label(
-                RichText::new("YBB v1.3  ·  歪歪子")
+                RichText::new("YBB v1.4  ·  歪歪子")
                     .size(9.5)
                     .color(SUB),
             );
@@ -996,8 +1203,42 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("YBB").size(26.0).strong().color(ACCENT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("v1.3").size(10.5).color(SUB));
+                ui.label(RichText::new("v1.4").size(10.5).color(SUB));
                 self.settings_menu(ui);
+
+                // 硬件加速：放在「设置」左边，用勾选框表明是否启用。
+                // 运行时禁止改动 —— 后端在开始那一刻就定了，中途改只会让人以为生效了。
+                let mut gpu = self.gpu_accel;
+                let cb = ui.add_enabled(
+                    !self.running,
+                    egui::Checkbox::new(&mut gpu, RichText::new("硬件加速").size(11.5).color(INK)),
+                );
+                let resp = cb
+                    .on_hover_text(
+                        "让显卡分担 OCR 计算，CPU 被游戏占满时读卡更稳。\n\
+                         速度提升有限，不需要高端显卡，核显也能用。\n\
+                         勾选后会在后台预热显卡，点「开始」时已经热好了。\n\n\
+                         这个功能还在实验阶段。如果你遇到识别不准、卡住、\n\
+                         闪退之类的问题，取消勾选即可，会立刻回到纯 CPU 识别，\n\
+                         和以前版本没有区别。",
+                    )
+                    .on_disabled_hover_text("运行中不能改，停止后再切换");
+                if resp.changed() {
+                    self.gpu_accel = gpu;
+                    self.persist_settings();
+                    // 立刻按新状态重建引擎并预热，这样点开始时不用再等着色器编译
+                    if let Some(tx) = &self.warm_tx {
+                        let _ = tx.send(WarmCmd::Rebuild(gpu));
+                    }
+                    self.push(
+                        Level::Info,
+                        if gpu {
+                            "已勾选硬件加速，正在后台预热显卡".into()
+                        } else {
+                            "已取消硬件加速，已回到纯 CPU 识别".into()
+                        },
+                    );
+                }
             });
         });
         ui.label(
@@ -1149,13 +1390,7 @@ impl App {
                     .changed()
                 {
                     self.skip_driver_prompt = skip;
-                    save_settings(&Settings {
-                        max_reroll: self.max_reroll,
-                        preload_model: self.preload_model,
-                        skip_driver_prompt: self.skip_driver_prompt,
-                        beep_enabled: self.beep_enabled,
-                        beep_volume: self.beep_volume,
-                    });
+                    self.persist_settings();
                 }
 
                 if let Some(msg) = &self.driver_msg {
@@ -1334,7 +1569,17 @@ impl eframe::App for App {
                 self.window_warn_ui(ui);
 
                 // ---- 选卡队列 ----
-                section_title(ui, "选卡队列");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("选卡队列").size(13.0).color(SUB).strong());
+                    ui.label(
+                        RichText::new("（完美一天2 = 第 2 次出现才选）")
+                            .size(9.5)
+                            .color(SUB),
+                    )
+                    .on_hover_text("写 2 = 看到第二次才选\n不带数字 = 见到就选");
+                });
+                ui.add_space(2.0);
                 card_frame().show(ui, |ui| {
                     // 竖屏下必须显式限宽，否则 desired_width(INFINITY) 会把内容撑出窗口
                     let w = ui.available_width();
@@ -1356,6 +1601,7 @@ impl eframe::App for App {
                             if resp.changed() && !self.running {
                                 self.progress = None;
                                 self.resume_at = None;
+                                self.resume_seen = None;
                             }
                         });
                     let hints = self.validation_hints();
@@ -1364,6 +1610,10 @@ impl eframe::App for App {
                         for h in hints {
                             ui.label(RichText::new(format!("⚠ {h}")).size(10.0).color(WARN));
                         }
+                    }
+                    if let Some(ch) = self.count_hint() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(ch).size(10.0).color(ACCENT));
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1579,5 +1829,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop.store(true, Ordering::SeqCst);
+        // 通知引擎线程收工，让它自己把 Maa/Tasker 释放掉再退出
+        if let Some(tx) = self.warm_tx.take() {
+            let _ = tx.send(WarmCmd::Quit);
+        }
     }
 }
